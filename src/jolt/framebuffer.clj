@@ -105,3 +105,49 @@
         (aset out (+ k 1) (aget bytes (+ j 1)))
         (aset out (+ k 2) (aget bytes (+ j 2)))))
     out))
+
+(defn- ws-byte?
+  "A PPM header whitespace octet (space, tab, CR or LF)."
+  [b]
+  (or (= b 9) (= b 10) (= b 13) (= b 32)))
+
+(defn ppm->rgba
+  "Decode the P6 binary PPM `->ppm-bytes` writes back into an rgba frame
+  {:width :height :bytes}. Parses the \"P6\nW H\n255\n\" header, then copies the
+  packed RGB triples into RGBA with alpha forced to 255. Throws on a wrong magic
+  or maxval — only what the reference sink produces is accepted."
+  [ppm-bytes]
+  (let [n (alength ppm-bytes)]
+    (when (or (< n 9)
+              (not= (bit-and (aget ppm-bytes 0) 0xFF) 80)   ; 'P'
+              (not= (bit-and (aget ppm-bytes 1) 0xFF) 54))  ; '6'
+      (throw (ex-info "ppm->rgba: not a P6 PPM" {:bytes n})))
+    (letfn [(skip-ws [i]
+              (loop [j i]
+                (if (and (< j n) (ws-byte? (aget ppm-bytes j)))
+                  (recur (inc j))
+                  j)))
+            (read-int [i]
+              (loop [j i acc 0]
+                (let [b (bit-and (aget ppm-bytes j) 0xFF)]
+                  (if (and (< j n) (<= 48 b) (<= b 57))
+                    (recur (inc j) (+ (* acc 10) (- b 48)))
+                    [j acc]))))]
+      (let [[i1 w] (read-int (skip-ws 2))
+            [i2 h] (read-int (skip-ws i1))
+            [i3 maxval] (read-int (skip-ws i2))
+            px (skip-ws i3)]
+        (when-not (= maxval 255)
+          (throw (ex-info "ppm->rgba: unsupported maxval" {:maxval maxval})))
+        (when (< (- n px) (* 3 w h))
+          (throw (ex-info "ppm->rgba: pixel data shorter than width*height*3"
+                          {:width w :height h :bytes (- n px)})))
+        (let [out (byte-array (* 4 w h))]
+          (dotimes [p (* w h)]
+            (let [src (+ px (* 3 p))
+                  dst (* 4 p)]
+              (aset out dst (aget ppm-bytes src))
+              (aset out (inc dst) (aget ppm-bytes (inc src)))
+              (aset out (+ dst 2) (aget ppm-bytes (+ src 2)))
+              (aset out (+ dst 3) 255)))
+          {:width w :height h :bytes out})))))

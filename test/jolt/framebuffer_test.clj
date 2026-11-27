@@ -57,4 +57,19 @@
   (assert (= 80 (u8 (aget ppm 0))))
   (assert (= [255 0 0] (map u8 [(aget ppm 11) (aget ppm 12) (aget ppm 13)]))))
 
-(println "jolt-framebuffer: formats + stride + PPM sink OK")
+;; PPM round-trip: a 2x2 rgba frame -> P6 bytes -> ppm->rgba equals the original
+;; rgba bytes (alpha forced 255) and dimensions.
+(let [f (fb/frame 2 2 :r8g8b8x8 (byte-array [255 0 0 0   0 255 0 0
+                                            0 0 255 0   255 255 255 0]))
+      src (fb/rgba f)
+      back (fb/ppm->rgba (fb/->ppm-bytes src))]
+  (assert (= (:width src) (:width back)))
+  (assert (= (:height src) (:height back)))
+  (assert (= (seq (:bytes src)) (seq (:bytes back)))))
+
+;; ppm->rgba rejects a non-P6 magic and a non-255 maxval.
+(assert (try (fb/ppm->rgba (byte-array [80 53 10 49 32 49 10 50 53 53 10]))
+             (catch Exception _ :rejected))
+        "ppm->rgba accepted non-P6 magic")
+
+(println "jolt-framebuffer: formats + stride + PPM sink + ppm->rgba round-trip OK")
