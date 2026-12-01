@@ -151,3 +151,77 @@
               (aset out (+ dst 2) (aget ppm-bytes (+ src 2)))
               (aset out (+ dst 3) 255)))
           {:width w :height h :bytes out})))))
+
+;; ---- raw RGBA frame file (the fast host<->runner scanout wire) ------------
+;; The runner writes each presented frame here instead of a P6 PPM: the frame is
+;; already decoded to canonical RGBA (see rgba above), so writing RGBA directly
+;; and reading it back skips the PPM encode + PPM decode round-trip that was the
+;; framebuffer lag. Self-describing: 4-byte magic "JFRM", 4-byte big-endian
+;; width, 4-byte big-endian height, then width*height*4 RGBA bytes.
+(defn ->rgba-file-bytes
+  "Serialize an rgba frame {:width :height :bytes} into a self-describing
+  byte-array (magic + width + height + raw RGBA pixels)."
+  [{:keys [width height bytes]}]
+  (let [bb (java.nio.ByteBuffer/allocate (+ 12 (alength bytes)))]
+    (.put bb (.getBytes "JFRM" "US-ASCII"))
+    (.putInt bb (int width))
+    (.putInt bb (int height))
+    (.put bb bytes)
+    (.array bb)))
+
+(defn rgba-file-bytes->rgba
+  "Decode ->rgba-file-bytes back into {:width :height :bytes}. Returns nil (does
+  not throw) on a wrong magic or a buffer too short for the declared size, so a
+  reader that catches a torn frame mid-atomic-rename just skips it."
+  [b]
+  (when (and (>= (alength b) 12)
+             (= "JFRM" (String. b 0 4 "US-ASCII")))
+    (let [bb (java.nio.ByteBuffer/wrap b)
+          w (.getInt bb 4)
+          h (.getInt bb 8)
+          n (* w h 4)]
+      (when (and (pos? w) (pos? h) (<= (+ 12 n) (alength b)))
+        (let [out (byte-array n)]
+          (System/arraycopy b 12 out 0 n)
+          {:width w :height h :bytes out})))))
+
+;; ---- raw frame file (zero-conversion + damage-tracking scanout wire) -------
+;; The runner writes the RAW packed frame (BGRA or RGBA — already in a
+;; GL-upload byte order for the common formats) plus a damage rect, so the host
+;; uploads only the changed region with glTexSubImage2D — no PPM, no
+;; packed->RGBA decode for the common formats. Header: 4-byte magic "JFRA",
+;; then big-endian uint32 width, height, fmt (0=BGRA 1=RGBA), damage x/y/w/h
+;; (w=0 means the whole frame), then width*height*4 raw pixels.
+(defn ->frame-file-bytes
+  [{:keys [width height fmt bytes damage]}]
+  (let [{:keys [x y w h]} damage
+        bb (java.nio.ByteBuffer/allocate (+ 32 (alength bytes)))]
+    (.put bb (.getBytes "JFRA" "US-ASCII"))
+    (.putInt bb (int width))
+    (.putInt bb (int height))
+    (.putInt bb (int fmt))
+    (.putInt bb (int (or x 0)))
+    (.putInt bb (int (or y 0)))
+    (.putInt bb (int (or w 0)))
+    (.putInt bb (int (or h 0)))
+    (.put bb bytes)
+    (.array bb)))
+
+(defn frame-file-bytes->frame
+  [b]
+  (when (and (>= (alength b) 32)
+             (= "JFRA" (String. b 0 4 "US-ASCII")))
+    (let [bb (java.nio.ByteBuffer/wrap b)
+          w (.getInt bb 4)
+          h (.getInt bb 8)
+          fmt (.getInt bb 12)
+          dx (.getInt bb 16)
+          dy (.getInt bb 20)
+          dw (.getInt bb 24)
+          dh (.getInt bb 28)
+          n (* w h 4)]
+      (when (and (pos? w) (pos? h) (<= (+ 32 n) (alength b)))
+        (let [out (byte-array n)]
+          (System/arraycopy b 32 out 0 n)
+          {:width w :height h :fmt fmt :bytes out
+           :damage {:x dx :y dy :w dw :h dh}})))))
